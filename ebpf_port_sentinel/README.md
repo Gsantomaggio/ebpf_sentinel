@@ -197,8 +197,26 @@ Without a key the sentinel exits at startup (before attaching XDP) with
 call fails, the connection is logged as an error ("could not validate"), never as fine or
 suspicious. Set `RUST_LOG=debug` to log the exact request payload.
 
-Each connection produces one line with a status badge, what Jev detected, what the port expects
-and the probability for every protocol, plus a `suspicious connection` warning when it is not ok:
+When stdout is a terminal (`docker exec -it`, a local shell) the sentinel shows a full-screen
+dashboard instead of scrolling lines:
+
+```
+ eBPF Port Sentinel
+ Uptime 00:12:41    Connections 58    Validator jev enabled (jev-latest)
+ Interfaces eth0, lo    Ports 5672, 1883
+ MATCH 41  MISMATCH 9  UNSURE 2  UNCHECKED 6  ERRORS 0
+─ Last 12 logs ──────────────────────────────────────────────
+14:58:19 MATCH     127.0.0.1:40020 -> 127.0.0.1:5672  amqp_0_9_1 (p=0.92)  (port 5672 expects amqp_0_9_1/amqp_1_0)
+14:58:19 MISMATCH  127.0.0.1:40021 -> 127.0.0.1:5672  no known protocol  (port 5672 expects amqp_0_9_1/amqp_1_0)
+ Ctrl-C to quit
+```
+
+It shows the counters, uptime, monitored interfaces and ports, and the last log rows that fit the
+window (`--lines N` caps them). Ctrl-C leaves the screen and prints the totals. Pass
+`--no-dashboard` for plain log lines; they are also used automatically when the output is piped or
+goes to `docker logs`, and then each connection produces one line with a status badge, what Jev
+detected, what the port expects and the probability for every protocol, plus a `suspicious
+connection` warning when it is not ok:
 
 ```
 ✅ MATCH    127.0.0.1:43502 -> 127.0.0.1:5552: detected rabbitmq_stream (p=0.92) | port 5552 expects rabbitmq_stream [amqp_0_9_1=0.02 ... tls=0.04]

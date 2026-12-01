@@ -1,8 +1,10 @@
 use anyhow::Context as _;
 
+mod dashboard;
 mod jev;
 mod validator;
 
+use std::io::IsTerminal as _;
 use std::path::PathBuf;
 
 use validator::{Connection, LogValidator};
@@ -11,7 +13,7 @@ use aya::maps::{HashMap, RingBuf};
 use aya::programs::{Xdp, XdpMode};
 use clap::Parser;
 use ebpf_port_sentinel_common::ConnEvent;
-use log::{debug, info, warn};
+use log::{debug, info};
 use tokio::io::{Interest, unix::AsyncFd};
 use tokio::{signal, sync::mpsc};
 
@@ -33,13 +35,26 @@ struct Opt {
     /// Jev model name or alias.
     #[clap(long, default_value = "jev-latest")]
     jev_model: String,
+    /// Print plain log lines instead of the full-screen dashboard. The dashboard is only used
+    /// when stdout is a terminal, so pipes and `docker logs` always get plain lines.
+    #[clap(long)]
+    no_dashboard: bool,
+    /// Most log rows the dashboard shows (default: as many as fit the terminal).
+    #[clap(long)]
+    lines: Option<usize>,
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
 
-    env_logger::init();
+    let tui = !opt.no_dashboard && std::io::stdout().is_terminal();
+    if tui {
+        // Log output would scribble over the dashboard; everything is shown in it instead.
+        env_logger::Builder::new().filter_level(log::LevelFilter::Off).init();
+    } else {
+        env_logger::init();
+    }
 
     // Bump the memlock rlimit. This is needed for older kernels that don't use the
     // new memcg based accounting, see https://lwn.net/Articles/837122/
@@ -60,12 +75,20 @@ async fn main() -> anyhow::Result<()> {
         env!("OUT_DIR"),
         "/ebpf_port_sentinel"
     )))?;
-    let Opt { iface, port: ports, enable_jev, jev_key_file, jev_model } = opt;
+    let Opt { iface, port: ports, enable_jev, jev_key_file, jev_model, lines, .. } = opt;
+
+    let dash = dashboard::Dashboard::new(
+        tui,
+        ports.clone(),
+        iface.clone(),
+        if enable_jev { format!("jev enabled ({jev_model})") } else { "jev disabled, logging only".into() },
+        lines,
+    );
 
     // Fail before attaching anything if Jev is requested but cannot be set up.
     let jev = if enable_jev {
         let key = jev::load_api_key(&jev_key_file)?;
-        Some(jev::JevValidator::new(key, jev_model.clone())?)
+        Some(jev::JevValidator::new(key, jev_model.clone(), dash.clone())?)
     } else {
         None
     };
@@ -100,9 +123,16 @@ async fn main() -> anyhow::Result<()> {
     // ring buffer reader, so events go through a bounded channel and are dropped when full.
     let (tx, rx) = mpsc::channel::<Connection>(1024);
     let validator_task = match jev {
-        Some(jev) => tokio::spawn(validator::run(jev, rx)),
-        None => tokio::spawn(validator::run(LogValidator, rx)),
+        Some(jev) => tokio::spawn(validator::run(jev, rx, dash.clone())),
+        None => {
+            tokio::spawn(validator::run(LogValidator { dash: dash.clone() }, rx, dash.clone()))
+        }
     };
+
+    // Everything that can fail at startup has run; from here on the dashboard owns the screen.
+    // `screen` restores the terminal when dropped, also on an early `?` return.
+    let screen = tui.then(dashboard::Screen::enter);
+    let render_task = tui.then(|| tokio::spawn(dashboard::render_loop(dash.clone())));
 
     let ctrl_c = signal::ctrl_c();
     tokio::pin!(ctrl_c);
@@ -114,13 +144,13 @@ async fn main() -> anyhow::Result<()> {
                 let ring = guard.get_inner_mut();
                 while let Some(item) = ring.next() {
                     if item.len() < size_of::<ConnEvent>() {
-                        warn!("short event: {} bytes", item.len());
+                        dash.error(format!("short event: {} bytes", item.len()));
                         continue;
                     }
                     // SAFETY: ConnEvent is repr(C) plain data; length checked above.
                     let ev: ConnEvent = unsafe { std::ptr::read_unaligned(item.as_ptr().cast()) };
                     if tx.try_send(Connection::from(&ev)).is_err() {
-                        warn!("validator is behind, dropping connection event");
+                        dash.error("validator is behind, dropping connection event".into());
                     }
                 }
                 guard.clear_ready();
@@ -129,6 +159,14 @@ async fn main() -> anyhow::Result<()> {
     }
     drop(tx);
     let _ = validator_task.await;
+    if let Some(render) = render_task {
+        render.abort();
+    }
+    // Leave the alternate screen first so the totals stay visible in the shell.
+    drop(screen);
+    if tui {
+        println!("{}", dash.summary());
+    }
     info!("exiting");
 
     Ok(())

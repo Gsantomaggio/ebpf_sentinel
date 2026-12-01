@@ -101,4 +101,4 @@ linux-sentinel: linux-build
 
 linux-sentinel-jev: linux-build
 	@test -f $(KEY_FILE) || { echo "$(KEY_FILE) not found: put the TypeSafe API key in it" >&2; exit 1; }
-	sudo RUST_LOG=$(RUST_LOG) TYPESAFE_API_KEY="$(JEV_KEY)" $(LINUX_BIN) $(LINUX_ARGS) --enable_jev
+	RUST_LOG=$(RUST_LOG) TYPESAFE_API_KEY="$(JEV_KEY)" $(LINUX_BIN) $(LINUX_ARGS) --enable_jev

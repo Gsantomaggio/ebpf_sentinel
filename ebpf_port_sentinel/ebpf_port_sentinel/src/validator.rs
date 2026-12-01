@@ -11,6 +11,9 @@ use std::sync::Arc;
 
 use ebpf_port_sentinel_common::{ConnEvent, FAMILY_IPV6};
 use log::info;
+
+use crate::dashboard::Dashboard;
+use crate::jev::Status;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
 
@@ -75,25 +78,35 @@ pub trait Validator {
 }
 
 /// Placeholder validator: just logs what it was given.
-pub struct LogValidator;
+pub struct LogValidator {
+    pub dash: Arc<Dashboard>,
+}
 
 impl Validator for LogValidator {
     async fn validate(&self, conn: &Connection) -> anyhow::Result<Verdict> {
-        info!(
-            "new connection {} -> {} first {} bytes: [{}] \"{}\"",
+        let line = format!(
+            "{} -> {} first {} bytes: [{}] \"{}\"",
             SocketAddr::new(conn.src.0, conn.src.1),
             SocketAddr::new(conn.dst.0, conn.dst.1),
             conn.first_bytes.len(),
             hex_of(&conn.first_bytes),
             ascii_of(&conn.first_bytes)
         );
+        if !self.dash.tui() {
+            info!("new connection {line}");
+        }
+        self.dash.record(Status::Unchecked, line);
         Ok(Verdict::Ok)
     }
 }
 
 /// Consume connections from `rx` until the sender side is dropped, validating up to
 /// `MAX_IN_FLIGHT` at a time. Returns once every started validation has finished.
-pub async fn run<V: Validator + Send + Sync + 'static>(validator: V, mut rx: mpsc::Receiver<Connection>) {
+pub async fn run<V: Validator + Send + Sync + 'static>(
+    validator: V,
+    mut rx: mpsc::Receiver<Connection>,
+    dash: Arc<Dashboard>,
+) {
     let validator = Arc::new(validator);
     let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
     let mut tasks = JoinSet::new();
@@ -102,15 +115,19 @@ pub async fn run<V: Validator + Send + Sync + 'static>(validator: V, mut rx: mps
         // instead of piling up unbounded work.
         let Ok(permit) = permits.clone().acquire_owned().await else { break };
         let validator = validator.clone();
+        let dash = dash.clone();
         tasks.spawn(async move {
             let _permit = permit;
             let (src, dst) = (SocketAddr::new(conn.src.0, conn.src.1), SocketAddr::new(conn.dst.0, conn.dst.1));
             match validator.validate(&conn).await {
                 Ok(Verdict::Ok) => {}
+                // The dashboard already shows the MISMATCH/UNSURE entry with its reason.
                 Ok(Verdict::Suspicious(reason)) => {
-                    log::warn!("suspicious connection {src} -> {dst}: {reason}")
+                    if !dash.tui() {
+                        log::warn!("suspicious connection {src} -> {dst}: {reason}")
+                    }
                 }
-                Err(e) => log::error!("could not validate connection {src} -> {dst}: {e:#}"),
+                Err(e) => dash.error(format!("could not validate connection {src} -> {dst}: {e:#}")),
             }
         });
         // Reap finished tasks so the set does not grow forever.

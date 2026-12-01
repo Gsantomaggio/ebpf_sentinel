@@ -9,12 +9,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::dashboard::Dashboard;
 use crate::validator::{Connection, Validator, Verdict, ascii_of, hex_of};
 
 const ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
@@ -292,16 +294,17 @@ pub struct JevValidator {
     model: String,
     /// ANSI colours in the log line: only on a terminal, and never when `NO_COLOR` is set.
     color: bool,
+    dash: Arc<Dashboard>,
 }
 
 impl JevValidator {
-    pub fn new(api_key: String, model: String) -> anyhow::Result<Self> {
+    pub fn new(api_key: String, model: String, dash: Arc<Dashboard>) -> anyhow::Result<Self> {
         let http = reqwest::Client::builder()
             .timeout(REQUEST_TIMEOUT)
             .build()
             .context("building the HTTP client")?;
         let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-        Ok(Self { http, api_key, model, color })
+        Ok(Self { http, api_key, model, color, dash })
     }
 
     /// The exact payload sent for a connection (logged at debug level, never includes the key).
@@ -343,15 +346,25 @@ impl Validator for JevValidator {
         let verdict = decide(port, &identified);
         let status = classify(port, &identified, &verdict);
         let expected = expected_protocols(port).map_or("any".to_owned(), names);
-        let expected = paint(&expected, "1;35", self.color);
-        log::info!(
-            "\n\n{ENTRY_SEPARATOR}\n{} {} -> {}: detected {} | port {port} expects {expected} [{}]",
-            status.badge(self.color),
-            std::net::SocketAddr::new(conn.src.0, conn.src.1),
-            std::net::SocketAddr::new(conn.dst.0, conn.dst.1),
-            paint(&describe(&identified), "1;36", self.color),
-            summary.join(" ")
+        let src = std::net::SocketAddr::new(conn.src.0, conn.src.1);
+        let dst = std::net::SocketAddr::new(conn.dst.0, conn.dst.1);
+        let detected = describe(&identified);
+        let summary = summary.join(" ");
+        // The dashboard keeps the counters and the recent-log window; without a terminal the
+        // same event is printed as a coloured log block instead. Rows are short on purpose (the
+        // per-protocol probabilities are only in the plain log) so they fit a narrow terminal.
+        self.dash.record(
+            status,
+            format!("{src} -> {dst}  {detected}  (port {port} expects {expected})"),
         );
+        if !self.dash.tui() {
+            log::info!(
+                "\n\n{ENTRY_SEPARATOR}\n{} {src} -> {dst}: detected {} | port {port} expects {} [{summary}]",
+                status.badge(self.color),
+                paint(&detected, "1;36", self.color),
+                paint(&expected, "1;35", self.color),
+            );
+        }
         Ok(verdict)
     }
 }
