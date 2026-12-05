@@ -3,8 +3,9 @@
 Watches TCP ports (for example the ports of a RabbitMQ broker) and records the **first bytes of
 every new connection**, to see which protocol each client really speaks. Optionally the bytes are
 passed to a validator ([TypeSafe's Jev model](https://docs.typesafe.ai)) that checks whether the
-protocol is the one expected on that port. The program only observes: it never drops or changes
-traffic.
+protocol is the one expected on that port. Optionally a local LLM ([Ollama](https://ollama.com),
+Qwen3 8B) reads the latest log rows and explains in plain words what is happening, naming the
+senders by IP address. The program only observes: it never drops or changes traffic.
 
 ## How it works
 
@@ -45,6 +46,16 @@ traffic.
 │                                    - compares with the port's protocol     │
 │                                                                            │
 │  7. Verdict > log line: MATCH, MISMATCH, UNSURE or UNCHECKED               │
+│                                                                            │
+│  8. LLM explainer (llm.rs, --enable_llm)                                   │
+│     - keeps the last X log rows in memory (--llm-logs, default 200)        │
+│     - when there is news (every --llm-interval s) sends them to Ollama     │
+│       (qwen3:8b, local, http://127.0.0.1:11434)                            │
+│     - gets a short explanation: protocols, sender IPs, what is suspicious  │
+│                                                                            │
+│  9. Dashboard (terminal), split in two panels:                             │
+│     ┌ top:    log rows (Jev verdicts) ─────────────────────────────────┐   │
+│     └ bottom: LLM explanation, shown only with --enable_llm ───────────┘   │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -55,6 +66,8 @@ traffic.
 | loader and reader | `ebpf_port_sentinel/src/main.rs` | attach XDP, read the ring buffer, feed the validator |
 | validator trait | `ebpf_port_sentinel/src/validator.rs` | `Connection`, `Verdict`, `LogValidator`, concurrency limit |
 | Jev validator | `ebpf_port_sentinel/src/jev.rs` | questions to Jev, protocol identification, expected protocol per port |
+| LLM explainer | `ebpf_port_sentinel/src/llm.rs` | last X logs > Ollama > plain-language explanation (`--enable_llm`) |
+| dashboard | `ebpf_port_sentinel/src/dashboard.rs` | counters, log panel and LLM panel in the terminal |
 
 Limits:
 
@@ -152,6 +165,7 @@ make test       # in a second terminal: run protocol-client
 | `make sentinel-bg` / `sentinel-jev-bg` | sentinel in the background, output in `/var/log/sentinel.log` |
 | `make sentinel-logs`             | follow the background sentinel's log                             |
 | `make sentinel-stop`             | stop the background sentinel                                     |
+| `make sentinel-llm` / `sentinel-jev-llm` | with `--enable_llm` (build with `WITH_OLLAMA=true`; `LLM_LOGS=200`) |
 | `make test`                      | run `protocol-client` (all tests)                                |
 | `make shell` / `make logs`       | shell in the container / follow the RabbitMQ logs                |
 
@@ -197,8 +211,45 @@ Without a key the sentinel exits at startup (before attaching XDP) with
 call fails, the connection is logged as an error ("could not validate"), never as fine or
 suspicious. Set `RUST_LOG=debug` to log the exact request payload.
 
-Each connection produces one line with a status badge, what Jev detected, what the port expects
-and the probability for every protocol, plus a `suspicious connection` warning when it is not ok:
+When stdout is a terminal (`docker exec -it`, a local shell) the sentinel shows a full-screen
+dashboard instead of scrolling lines:
+
+```
+ eBPF Port Sentinel
+ Uptime 00:12:41    Connections 58    Validator jev enabled (jev-latest)
+ Interfaces eth0, lo    Ports 5672, 1883
+ MATCH 41  MISMATCH 9  UNSURE 2  UNCHECKED 6  ERRORS 0
+─ Last 12 logs ──────────────────────────────────────────────
+14:58:19 MATCH     127.0.0.1:40020 -> 127.0.0.1:5672  amqp_0_9_1 (p=0.92)  (port 5672 expects amqp_0_9_1/amqp_1_0)
+14:58:19 MISMATCH  127.0.0.1:40021 -> 127.0.0.1:5672  no known protocol  (port 5672 expects amqp_0_9_1/amqp_1_0)
+ Ctrl-C to quit
+```
+
+With `--enable_llm` the screen is split in two panels: the log rows on top and the LLM explanation
+below (about 40% of the height), with its own status line:
+
+```
+ eBPF Port Sentinel
+ Uptime 00:12:41    Connections 58    Validator jev enabled (jev-latest)
+ Interfaces eth0, lo    Ports 5672, 1883
+ MATCH 41  MISMATCH 9  UNSURE 2  UNCHECKED 6  ERRORS 0
+─ Last 9 logs ───────────────────────────────────────────────
+14:58:19 MATCH     10.0.0.7:40020 -> 10.0.0.2:5672  amqp_0_9_1 (p=0.92)  (port 5672 expects amqp_0_9_1/amqp_1_0)
+14:58:21 MISMATCH  203.0.113.9:51000 -> 10.0.0.2:5672  http (p=0.95)  (port 5672 expects amqp_0_9_1/amqp_1_0)
+14:58:22 MISMATCH  203.0.113.9:51001 -> 10.0.0.2:5672  no known protocol  (port 5672 expects ...)
+─ LLM qwen3:8b · last 58 logs, updated 14:58:30 ─────────────
+ 203.0.113.9 sent HTTP and unknown bytes to the AMQP port 5672 (2 MISMATCH): suspicious.
+ 10.0.0.7 connected to AMQP and MQTT ports as expected.
+ 10.0.0.8 connected to the RabbitMQ stream port as expected.
+ Ctrl-C to quit
+```
+
+It shows the counters, uptime, monitored interfaces and ports, and the last log rows that fit the
+window (`--lines N` caps them). Ctrl-C leaves the screen and prints the totals. Pass
+`--no-dashboard` for plain log lines; they are also used automatically when the output is piped or
+goes to `docker logs`, and then each connection produces one line with a status badge, what Jev
+detected, what the port expects and the probability for every protocol, plus a `suspicious
+connection` warning when it is not ok:
 
 ```
 ✅ MATCH    127.0.0.1:43502 -> 127.0.0.1:5552: detected rabbitmq_stream (p=0.92) | port 5552 expects rabbitmq_stream [amqp_0_9_1=0.02 ... tls=0.04]
@@ -223,6 +274,50 @@ identified on its own port and the `random` connections are flagged. MQTT is the
 questions each), so a busy port makes many requests. Jev is weaker on hex/binary input than on
 text, and these protocols have fixed magic bytes that plain code could also match; Jev earns its
 place for traffic you cannot enumerate in advance.
+
+### Explaining the traffic with a local LLM (`--enable_llm`)
+
+With `--enable_llm` the sentinel keeps the last X log rows in memory (default 200,
+`--llm-logs N`) and, whenever there is something new (at most once every `--llm-interval` seconds,
+default 15), sends them to a local [Ollama](https://ollama.com) server. The model (default
+`qwen3:8b`, `--llm-model`) explains in plain words what is happening: which protocols show up,
+**who sent them (the client IP addresses, grouped per sender with the connection count and ports)**
+and what looks suspicious; every MISMATCH or UNSURE row is called out for its sender. Works with or
+without `--enable_jev`; the rows the model reads are whatever the dashboard shows.
+
+| flag | default | meaning |
+|------|---------|---------|
+| `--enable_llm` | off | turn the LLM explanation on |
+| `--llm-logs N` | 200 | how many of the most recent log rows are sent |
+| `--llm-model` | `qwen3:8b` | Ollama model |
+| `--llm-url` | `http://127.0.0.1:11434` | Ollama server |
+| `--llm-interval S` | 15 | minimum seconds between two analyses (only when there are new rows) |
+
+The image does not contain Ollama unless you ask for it at build time (the model is baked in, about
+5 GB):
+
+```shell
+docker build --target all-in-one --build-arg WITH_OLLAMA=true -t sentinel-rabbit .
+#   --build-arg OLLAMA_MODEL=qwen3:8b     another tag from https://ollama.com/library
+make build WITH_OLLAMA=true               # same through the Makefile
+make up                                   # recreate the container: it keeps the image it was started from
+make sentinel-llm                         # or sentinel-jev-llm for Jev + LLM
+```
+
+If the panel says `cannot reach Ollama`, the running container was created from an image built
+without `WITH_OLLAMA=true` (check with `docker exec sr ollama list`): rebuild and run `make up`.
+
+The container starts `ollama serve` next to RabbitMQ; the sentinel talks to
+`http://127.0.0.1:11434` (`--llm-url`). The dashboard is split in two panels: the Jev/log rows on
+top, the LLM explanation below with its status (`analysing the last N logs...`, or the time of the
+last update). The previous explanation stays visible while the next one is computed; if Ollama is
+unreachable the error is shown in the panel. Without a terminal (pipes, `docker logs`,
+`--no-dashboard`) each explanation is logged as `llm analysis of the last N logs:`.
+
+Inference runs on the CPU unless the container has a GPU, so an answer can take tens of seconds;
+requests are sent one at a time and never block capture. The logs stay on the machine (Ollama is
+local), unlike Jev. `--llm-logs` also raises the number of rows kept in memory above the default
+500 when set higher.
 
 ### Protocol test client
 
@@ -310,6 +405,9 @@ Jev](#validating-the-protocol-with-jev---enable_jev)); the key comes from `TYPES
 TYPESAFE_API_KEY="$(cat env)" sudo -E ./target/release/ebpf_port_sentinel \
     --iface lo,eth0 --port 5672,1883,5552,15672 --enable_jev
 ```
+
+For `--enable_llm` on a native host install Ollama yourself (`ollama pull qwen3:8b`, then
+`ollama serve`) and add `--enable_llm` to the command above.
 
 ## License
 
