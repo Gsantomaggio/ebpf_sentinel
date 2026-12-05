@@ -20,6 +20,10 @@ PORTS      ?= 5672,1883,5552,15672
 RUST_LOG   ?= info
 KEY_FILE   ?= env
 TESTS      ?=
+# make build WITH_OLLAMA=true installs Ollama + OLLAMA_MODEL in the image (for --enable_llm).
+WITH_OLLAMA  ?= false
+OLLAMA_MODEL ?= qwen3:8b
+LLM_LOGS     ?= 200
 
 SENTINEL    = ebpf_port_sentinel --iface $(IFACES) --port $(PORTS)
 LINUX_BIN   = ./target/release/ebpf_port_sentinel
@@ -38,6 +42,8 @@ help:
 	@echo "restart          down + up"
 	@echo "sentinel         run the sentinel in the foreground"
 	@echo "sentinel-jev     same, with --enable_jev (API key read from $(KEY_FILE))"
+	@echo "sentinel-llm     same, with --enable_llm (image built with WITH_OLLAMA=true)"
+	@echo "sentinel-jev-llm Jev and LLM together: Jev log on top, LLM explanation below"
 	@echo "sentinel-bg      run the sentinel in the background, output in /var/log/sentinel.log"
 	@echo "sentinel-jev-bg  same, with --enable_jev"
 	@echo "sentinel-logs    follow the background sentinel's log"
@@ -50,7 +56,8 @@ help:
 	@echo "linux-sentinel-jev  native Linux: same, with --enable_jev (key from $(KEY_FILE))"
 
 build:
-	docker build --target all-in-one -t $(IMAGE) .
+	docker build --target all-in-one --build-arg WITH_OLLAMA=$(WITH_OLLAMA) \
+		--build-arg OLLAMA_MODEL=$(OLLAMA_MODEL) -t $(IMAGE) .
 
 # --privileged is needed to load XDP/eBPF programs.
 up: down
@@ -67,6 +74,14 @@ sentinel:
 sentinel-jev:
 	@test -f $(KEY_FILE) || { echo "$(KEY_FILE) not found: put the TypeSafe API key in it" >&2; exit 1; }
 	docker exec -it -e RUST_LOG=$(RUST_LOG) -e TYPESAFE_API_KEY="$(JEV_KEY)" $(CONTAINER) $(SENTINEL) --enable_jev
+
+sentinel-llm:
+	docker exec -it -e RUST_LOG=$(RUST_LOG) $(CONTAINER) $(SENTINEL) --enable_llm --llm-logs $(LLM_LOGS)
+
+sentinel-jev-llm:
+	@test -f $(KEY_FILE) || { echo "$(KEY_FILE) not found: put the TypeSafe API key in it" >&2; exit 1; }
+	docker exec -it -e RUST_LOG=$(RUST_LOG) -e TYPESAFE_API_KEY="$(JEV_KEY)" $(CONTAINER) $(SENTINEL) \
+		--enable_jev --enable_llm --llm-logs $(LLM_LOGS)
 
 sentinel-bg:
 	docker exec -d -e RUST_LOG=$(RUST_LOG) $(CONTAINER) sh -c '$(SENTINEL) > /var/log/sentinel.log 2>&1'

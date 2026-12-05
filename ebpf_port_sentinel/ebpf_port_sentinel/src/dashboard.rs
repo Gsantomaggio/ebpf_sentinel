@@ -19,6 +19,8 @@ use crate::jev::Status;
 const KEEP: usize = 500;
 /// Rows taken by everything but the log: title, 3 info lines, log heading, footer.
 const CHROME_ROWS: usize = 6;
+/// Extra rows taken by the LLM panel's heading.
+const LLM_HEADING_ROWS: usize = 1;
 /// Columns before the message in a log row: `HH:MM:SS ` plus a 9-wide label and a space.
 const PREFIX_COLS: usize = 19;
 const REDRAW_EVERY: Duration = Duration::from_millis(250);
@@ -42,6 +44,27 @@ impl Kind {
     }
 }
 
+/// What the LLM panel is doing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LlmState {
+    /// Nothing to analyse yet.
+    Idle,
+    /// A request for the last `n` logs is in flight.
+    Thinking(usize),
+    /// The last answer was based on `n` logs.
+    Done(usize),
+    Failed(String),
+}
+
+struct LlmPanel {
+    model: String,
+    /// How many of the last logs are handed to the model.
+    logs: usize,
+    state: LlmState,
+    text: String,
+    updated: Option<libc::time_t>,
+}
+
 struct Entry {
     at: libc::time_t,
     kind: Kind,
@@ -55,7 +78,10 @@ struct Inner {
     unsure: u64,
     unchecked: u64,
     errors: u64,
+    /// Entries ever pushed; lets the LLM task tell whether anything is new.
+    seq: u64,
     entries: VecDeque<Entry>,
+    llm: Option<LlmPanel>,
 }
 
 impl Inner {
@@ -67,7 +93,9 @@ impl Inner {
             Kind::Status(Status::Unchecked) => self.unchecked += 1,
             Kind::Error => self.errors += 1,
         }
-        if self.entries.len() == KEEP {
+        self.seq += 1;
+        let keep = KEEP.max(self.llm.as_ref().map_or(0, |l| l.logs));
+        while self.entries.len() >= keep {
             self.entries.pop_front();
         }
         self.entries.push_back(Entry { at: now(), kind, text });
@@ -93,6 +121,7 @@ impl Dashboard {
         ifaces: Vec<String>,
         validator: String,
         max_lines: Option<usize>,
+        llm: Option<(String, usize)>,
     ) -> Arc<Self> {
         Arc::new(Self {
             started: Instant::now(),
@@ -101,7 +130,16 @@ impl Dashboard {
             validator,
             tui,
             max_lines,
-            inner: Mutex::new(Inner::default()),
+            inner: Mutex::new(Inner {
+                llm: llm.map(|(model, logs)| LlmPanel {
+                    model,
+                    logs,
+                    state: LlmState::Idle,
+                    text: String::new(),
+                    updated: None,
+                }),
+                ..Inner::default()
+            }),
         })
     }
 
@@ -122,6 +160,50 @@ impl Dashboard {
             log::error!("{text}");
         }
         self.lock().push(Kind::Error, text);
+    }
+
+    /// The last `n` log rows as plain text (`HH:MM:SS LABEL message`), oldest first, and the
+    /// number of entries pushed so far (changes whenever there is something new).
+    pub fn recent_logs(&self, n: usize) -> (u64, Vec<String>) {
+        let i = self.lock();
+        let skip = i.entries.len().saturating_sub(n);
+        let rows = i
+            .entries
+            .iter()
+            .skip(skip)
+            .map(|e| format!("{} {} {}", clock(e.at), e.kind.label().0.trim_end(), e.text))
+            .collect();
+        (i.seq, rows)
+    }
+
+    /// The LLM request for `n` logs has started.
+    pub fn llm_thinking(&self, n: usize) {
+        if let Some(l) = self.lock().llm.as_mut() {
+            l.state = LlmState::Thinking(n);
+        }
+    }
+
+    /// The LLM explained `n` logs. Outside the dashboard the text goes to the normal log.
+    pub fn llm_result(&self, n: usize, text: String) {
+        if !self.tui {
+            log::info!("llm analysis of the last {n} logs:\n{text}");
+        }
+        if let Some(l) = self.lock().llm.as_mut() {
+            l.state = LlmState::Done(n);
+            l.text = text;
+            l.updated = Some(now());
+        }
+    }
+
+    /// The LLM could not answer. Kept out of the log entries on purpose: they would count as
+    /// news and trigger another analysis.
+    pub fn llm_failed(&self, why: String) {
+        if !self.tui {
+            log::error!("llm analysis failed: {why}");
+        }
+        if let Some(l) = self.lock().llm.as_mut() {
+            l.state = LlmState::Failed(why);
+        }
     }
 
     /// One line with the totals, printed after the dashboard closes so they stay on screen.
@@ -175,7 +257,10 @@ impl Dashboard {
             paint(format!("ERRORS {}", i.errors), "1;35"),
         ));
 
-        let fit_rows = rows.saturating_sub(CHROME_ROWS).max(1);
+        let llm = i.llm.as_ref();
+        let avail = rows.saturating_sub(CHROME_ROWS + if llm.is_some() { LLM_HEADING_ROWS } else { 0 });
+        // With the LLM panel the log gets the top ~60% and the explanation the rest.
+        let fit_rows = if llm.is_some() { avail.saturating_sub((avail * 2 / 5).max(1)).max(1) } else { avail.max(1) };
         let shown = self.max_lines.map_or(fit_rows, |n| n.clamp(1, fit_rows));
         let heading = format!("─ Last {shown} logs ");
         let rule = "─".repeat(cols.saturating_sub(heading.chars().count()));
@@ -194,6 +279,39 @@ impl Dashboard {
         // Pad so the footer stays on the last row.
         let blanks = shown.saturating_sub(i.entries.len().min(shown));
         lines.extend(std::iter::repeat_n(String::new(), blanks));
+
+        if let Some(l) = llm {
+            let llm_rows = avail.saturating_sub(shown).max(1);
+            let status = match &l.state {
+                LlmState::Idle => "waiting for logs".to_owned(),
+                LlmState::Thinking(n) => format!("analysing the last {n} logs..."),
+                LlmState::Done(n) => format!(
+                    "last {n} logs, updated {}",
+                    l.updated.map_or_else(|| "-".into(), clock)
+                ),
+                LlmState::Failed(_) => "failed".to_owned(),
+            };
+            let heading = format!("─ LLM {} · {status} ", l.model);
+            let rule = "─".repeat(cols.saturating_sub(heading.chars().count()));
+            lines.push(paint(fit(&format!("{heading}{rule}"), cols), "2"));
+
+            let (text, code) = match &l.state {
+                LlmState::Failed(why) => (format!("LLM request failed: {why}"), "1;31"),
+                LlmState::Idle if l.text.is_empty() => (String::new(), "0"),
+                // Keep showing the previous explanation while the next one is computed.
+                _ => (l.text.clone(), "0"),
+            };
+            let mut body = wrap(&text, cols.saturating_sub(2));
+            if body.len() > llm_rows {
+                body.truncate(llm_rows);
+                if let Some(last) = body.last_mut() {
+                    *last = fit(&format!("{last} …"), cols.saturating_sub(2));
+                }
+            }
+            let used = body.len();
+            lines.extend(body.into_iter().map(|b| format!(" {}", paint(b, code))));
+            lines.extend(std::iter::repeat_n(String::new(), llm_rows - used));
+        }
         lines.push(paint(" Ctrl-C to quit".to_owned(), "2"));
 
         // Home, then every line cleared to its end, then clear whatever is left below.
@@ -267,6 +385,45 @@ fn uptime(d: Duration) -> String {
     if days > 0 { format!("{days}d {h:02}:{m:02}:{s:02}") } else { format!("{h:02}:{m:02}:{s:02}") }
 }
 
+/// Word-wrap `text` to `width` columns; newlines are kept, over-long words are split.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    for para in text.lines() {
+        let mut cur = String::new();
+        let mut len = 0;
+        for word in para.split_whitespace() {
+            let mut word: Vec<char> = word.chars().collect();
+            while word.len() > width {
+                if len > 0 {
+                    out.push(std::mem::take(&mut cur));
+                    len = 0;
+                }
+                out.push(word.drain(..width).collect());
+            }
+            let wl = word.len();
+            if wl == 0 {
+                continue;
+            }
+            if len > 0 && len + 1 + wl > width {
+                out.push(std::mem::take(&mut cur));
+                len = 0;
+            }
+            if len > 0 {
+                cur.push(' ');
+                len += 1;
+            }
+            cur.extend(word);
+            len += wl;
+        }
+        out.push(cur);
+    }
+    while out.last().is_some_and(String::is_empty) {
+        out.pop();
+    }
+    out
+}
+
 /// Cut `s` to at most `width` characters, ending in `…` when something was dropped.
 fn fit(s: &str, width: usize) -> String {
     if s.chars().count() <= width {
@@ -282,7 +439,18 @@ mod tests {
     use super::*;
 
     fn dash(max_lines: Option<usize>) -> Arc<Dashboard> {
-        Dashboard::new(true, vec![5672, 1883], vec!["eth0".into(), "lo".into()], "enabled".into(), max_lines)
+        Dashboard::new(true, vec![5672, 1883], vec!["eth0".into(), "lo".into()], "enabled".into(), max_lines, None)
+    }
+
+    fn dash_llm(keep: usize) -> Arc<Dashboard> {
+        Dashboard::new(
+            true,
+            vec![5672],
+            vec!["lo".into()],
+            "enabled".into(),
+            None,
+            Some(("qwen3:8b".into(), keep)),
+        )
     }
 
     /// Drop the ANSI escapes so assertions read like the screen does.
@@ -355,6 +523,50 @@ mod tests {
             d.record(Status::Match, n.to_string());
         }
         assert_eq!(d.lock().entries.len(), KEEP);
+    }
+
+    #[test]
+    fn llm_panel_is_split_from_the_logs() {
+        let d = dash_llm(200);
+        d.record(Status::Match, "a-log-row".into());
+        d.llm_result(1, "all traffic looks normal".into());
+        let screen = plain(&d.render(100, 30));
+        let log_at = screen.find("a-log-row").expect(&screen);
+        let head_at = screen.find("LLM qwen3:8b").expect(&screen);
+        let text_at = screen.find("all traffic looks normal").expect(&screen);
+        assert!(log_at < head_at && head_at < text_at, "{screen}");
+        assert_eq!(screen.lines().count(), 30, "{screen}");
+        assert!(!plain(&dash(None).render(100, 30)).contains("LLM"));
+    }
+
+    #[test]
+    fn llm_failure_is_shown_without_new_entries() {
+        let d = dash_llm(200);
+        d.record(Status::Match, "x".into());
+        let (seq, _) = d.recent_logs(10);
+        d.llm_failed("connection refused".into());
+        assert_eq!(d.recent_logs(10).0, seq);
+        assert!(plain(&d.render(100, 30)).contains("connection refused"));
+    }
+
+    #[test]
+    fn recent_logs_returns_the_last_n_and_llm_raises_the_cap() {
+        let d = dash_llm(KEEP + 100);
+        for n in 0..KEEP + 50 {
+            d.record(Status::Match, format!("e{n}"));
+        }
+        assert_eq!(d.lock().entries.len(), KEEP + 50);
+        let (seq, rows) = d.recent_logs(3);
+        assert_eq!(seq as usize, KEEP + 50);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[2].ends_with(&format!("e{}", KEEP + 49)), "{rows:?}");
+    }
+
+    #[test]
+    fn wrap_splits_on_words_and_long_words() {
+        assert_eq!(wrap("aaa bbb ccc", 7), vec!["aaa bbb", "ccc"]);
+        assert_eq!(wrap("a\n\nb", 5), vec!["a", "", "b"]);
+        assert_eq!(wrap("abcdefg", 3), vec!["abc", "def", "g"]);
     }
 
     #[test]

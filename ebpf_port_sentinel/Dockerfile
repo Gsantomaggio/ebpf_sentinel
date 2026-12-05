@@ -60,6 +60,25 @@ RUN python3 -m venv /opt/venv \
     && /opt/venv/bin/pip install --no-cache-dir pika paho-mqtt rstream rabbitmq-amqp-python-client==2.0.0rc1
 COPY clients/protocol_client.py /usr/local/bin/protocol-client
 RUN chmod +x /usr/local/bin/protocol-client
+# Optional local LLM for `ebpf_port_sentinel --enable_llm`: Ollama plus a model baked into the
+# image (about 5 GB for the default). Off by default:
+#   docker build --target all-in-one --build-arg WITH_OLLAMA=true -t sentinel-rabbit .
+#   ... --build-arg OLLAMA_MODEL=qwen3:8b   (any tag from https://ollama.com/library)
+ARG WITH_OLLAMA=false
+ARG OLLAMA_MODEL=qwen3:8b
+ENV WITH_OLLAMA=${WITH_OLLAMA} OLLAMA_MODEL=${OLLAMA_MODEL} OLLAMA_MODELS=/opt/ollama/models
+RUN if [ "$WITH_OLLAMA" = "true" ]; then \
+        set -eu; \
+        apt-get update && apt-get install -y --no-install-recommends zstd \
+        && curl -fsSL https://ollama.com/install.sh | sh \
+        && mkdir -p "$OLLAMA_MODELS" \
+        && (ollama serve >/tmp/ollama-build.log 2>&1 &) \
+        && until ollama list >/dev/null 2>&1; do sleep 1; done \
+        && ollama pull "$OLLAMA_MODEL" \
+        && pkill -f "ollama serve"; \
+        apt-get clean; \
+    fi
+# After the Ollama step so a code change does not re-download the model.
 COPY --from=builder /ebpf_port_sentinel /usr/local/bin/ebpf_port_sentinel
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 ENV RUST_LOG=info

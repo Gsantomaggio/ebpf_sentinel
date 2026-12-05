@@ -152,6 +152,7 @@ make test       # in a second terminal: run protocol-client
 | `make sentinel-bg` / `sentinel-jev-bg` | sentinel in the background, output in `/var/log/sentinel.log` |
 | `make sentinel-logs`             | follow the background sentinel's log                             |
 | `make sentinel-stop`             | stop the background sentinel                                     |
+| `make sentinel-llm` / `sentinel-jev-llm` | with `--enable_llm` (build with `WITH_OLLAMA=true`; `LLM_LOGS=200`) |
 | `make test`                      | run `protocol-client` (all tests)                                |
 | `make shell` / `make logs`       | shell in the container / follow the RabbitMQ logs                |
 
@@ -241,6 +242,38 @@ identified on its own port and the `random` connections are flagged. MQTT is the
 questions each), so a busy port makes many requests. Jev is weaker on hex/binary input than on
 text, and these protocols have fixed magic bytes that plain code could also match; Jev earns its
 place for traffic you cannot enumerate in advance.
+
+### Explaining the traffic with a local LLM (`--enable_llm`)
+
+With `--enable_llm` the sentinel keeps the last X log rows in memory (default 200,
+`--llm-logs N`) and, whenever there is something new (at most once every `--llm-interval` seconds,
+default 15), sends them to a local [Ollama](https://ollama.com) server. The model (default
+`qwen3:8b`, `--llm-model`) explains in plain words what is happening: which protocols and clients
+show up and what looks suspicious. Works with or without `--enable_jev`; the rows the model reads
+are whatever the dashboard shows.
+
+The image does not contain Ollama unless you ask for it at build time (the model is baked in, about
+5 GB):
+
+```shell
+docker build --target all-in-one --build-arg WITH_OLLAMA=true -t sentinel-rabbit .
+#   --build-arg OLLAMA_MODEL=qwen3:8b     another tag from https://ollama.com/library
+make build WITH_OLLAMA=true               # same through the Makefile
+make up
+make sentinel-llm                         # or sentinel-jev-llm for Jev + LLM
+```
+
+The container starts `ollama serve` next to RabbitMQ; the sentinel talks to
+`http://127.0.0.1:11434` (`--llm-url`). The dashboard is split in two panels: the Jev/log rows on
+top, the LLM explanation below with its status (`analysing the last N logs...`, or the time of the
+last update). The previous explanation stays visible while the next one is computed; if Ollama is
+unreachable the error is shown in the panel. Without a terminal (pipes, `docker logs`,
+`--no-dashboard`) each explanation is logged as `llm analysis of the last N logs:`.
+
+Inference runs on the CPU unless the container has a GPU, so an answer can take tens of seconds;
+requests are sent one at a time and never block capture. The logs stay on the machine (Ollama is
+local), unlike Jev. `--llm-logs` also raises the number of rows kept in memory above the default
+500 when set higher.
 
 ### Protocol test client
 
